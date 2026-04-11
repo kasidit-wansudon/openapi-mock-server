@@ -1,0 +1,8 @@
+app:
+  name: openapi-mock-server
+  env: development
+  port: 8080
+database:
+  host: localhost
+  port: 5432
+  name: openapi-mock-server_db

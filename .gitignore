@@ -1,0 +1,10 @@
+# Go binaries
+/bin/
+*.exe
+*.test
+*.out
+# Env
+.env
+config/local.yaml
+# Vendor
+/vendor/
