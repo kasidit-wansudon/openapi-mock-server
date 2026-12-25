@@ -160,12 +160,13 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// cors allows every web page to read the answers. Pages on this machine, where
-// front ends are developed, may also send cookies; browsers want the exact origin
-// for that. It returns true when the request was only the browser asking first.
+// cors allows every web page to read the made-up answers. Pages on this machine,
+// where front ends are developed, may also send cookies; browsers want the exact
+// origin for that. It returns true when the request was only the browser asking
+// first.
 func (h *Handler) cors(w http.ResponseWriter, r *http.Request) bool {
 	origin := r.Header.Get("Origin")
-	if origin == "" {
+	if origin == "" || !h.opensTo(origin) {
 		return false
 	}
 	w.Header().Add("Vary", "Origin")
@@ -187,6 +188,11 @@ func (h *Handler) cors(w http.ResponseWriter, r *http.Request) bool {
 	w.WriteHeader(http.StatusNoContent)
 	return true
 }
+
+// opensTo says whether this server decides about CORS for the origin. Behind a
+// proxy can be an API of a private network, and any page the developer visits
+// could read it through this server: there the real API decides about strangers.
+func (h *Handler) opensTo(origin string) bool { return h.proxy == nil || isLocal(origin) }
 
 func isLocal(origin string) bool {
 	u, err := url.Parse(origin)
@@ -352,13 +358,14 @@ func echo(value any, pathParams map[string]string, schema *spec.Schema) any {
 	if !ok {
 		return value
 	}
+	object = maps.Clone(object) // it can be an example out of the spec
 	for name, text := range pathParams {
 		property := name
 		if _, ok := object[name]; !ok && len(pathParams) == 1 && strings.HasSuffix(strings.ToLower(name), "id") {
 			property = "id" // /orders/{orderId}
 		}
 		old, ok := object[property]
-		if !ok || schema.Check(object) != nil {
+		if !ok {
 			continue
 		}
 		object[property] = scalar(text, []string{"integer"})

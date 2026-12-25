@@ -1,7 +1,6 @@
 package mock
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -97,7 +96,7 @@ var errNotRead = errors.New("not read")
 // does not fit stays a string, and the schema then says what is wrong.
 func (h *Handler) decodeParam(p spec.Param, raw []string) (any, error) {
 	if p.JSON {
-		v, err := jsonschema.UnmarshalJSON(strings.NewReader(raw[0]))
+		v, err := spec.ParseJSON([]byte(raw[0]))
 		if err != nil {
 			return nil, errors.New("is not valid JSON")
 		}
@@ -144,7 +143,7 @@ func scalar(text string, types []string) any {
 	for _, t := range types {
 		switch t {
 		case "integer", "number":
-			if v, err := jsonschema.UnmarshalJSON(strings.NewReader(text)); err == nil {
+			if v, err := spec.ParseJSON([]byte(text)); err == nil {
 				if n, ok := v.(json.Number); ok {
 					return n
 				}
@@ -237,7 +236,7 @@ func (h *Handler) validateBody(op *spec.Operation, r *http.Request, body []byte)
 	}
 	switch {
 	case spec.IsJSON(kind):
-		value, err := jsonschema.UnmarshalJSON(bytes.NewReader(body))
+		value, err := spec.ParseJSON(body)
 		if err != nil {
 			return []Problem{{"body", "", "is not valid JSON: " + err.Error()}}
 		}
@@ -349,8 +348,10 @@ func problems(location, root string, err error) []Problem {
 		case *kind.AnyOf:
 			alternatives(e, at, add, walk)
 		default:
-			if len(e.Causes) == 0 {
-				add(at, fmt.Sprintf("does not satisfy %s", strings.Join(e.ErrorKind.KeywordPath(), "/")))
+			if keyword := strings.Join(e.ErrorKind.KeywordPath(), "/"); len(e.Causes) == 0 && keyword != "" {
+				add(at, "does not satisfy "+keyword)
+			} else if len(e.Causes) == 0 {
+				add(at, "is ruled out by the schema") // by "not" or by a schema that is just false
 			}
 			for _, cause := range e.Causes {
 				walk(cause)

@@ -18,8 +18,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/santhosh-tekuri/jsonschema/v6"
-
 	"github.com/kasidit-wansudon/openapi-mock-server/spec"
 )
 
@@ -141,7 +139,6 @@ func (h *Handler) newProxy() http.Handler {
 		ErrorLog: h.opts.Log,
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(h.opts.Proxy)
-			p.Out.Host = h.opts.Proxy.Host
 			p.Out.Header.Del("Accept-Encoding") // the transport then unpacks gzip itself
 		},
 		ModifyResponse: h.received,
@@ -156,7 +153,7 @@ func (h *Handler) newProxy() http.Handler {
 // compared with the spec and recorded.
 func (h *Handler) received(res *http.Response) error {
 	res.Header.Set(sourceHeader, "proxy")
-	if h.opts.CORS && res.Request.Header.Get("Origin") != "" {
+	if origin := res.Request.Header.Get("Origin"); h.opts.CORS && origin != "" && h.opensTo(origin) {
 		for name := range res.Header { // two sets of CORS headers make browsers refuse
 			if strings.HasPrefix(name, "Access-Control-") {
 				res.Header.Del(name)
@@ -205,9 +202,9 @@ func (h *Handler) compare(ex exchange, status int, kind string, body []byte) {
 	if i < 0 {
 		return
 	}
-	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(body))
+	value, err := spec.ParseJSON(body)
 	if err != nil {
-		h.opts.Log.Printf("%s: the body is not valid JSON", name)
+		h.opts.Log.Printf("%s: the body cannot be read: %v", name, err)
 		return
 	}
 	for _, p := range problems("body", "", response.Media[i].Schema.Check(value)) {

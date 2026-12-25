@@ -99,6 +99,9 @@ func TestAnswers(t *testing.T) {
 	if w := send(h, "GET", "/orders/abc", ""); w.Code != 200 || w.Header().Get("X-Mock-Warning") != "" || strings.Contains(w.Body.String(), "abc") {
 		t.Errorf("an id of the wrong type got into the answer: %v %s", w.Header(), w.Body)
 	}
+	if other := send(h, "GET", "/orders?page=2", ""); other.Body.String() == send(h, "GET", "/orders?page=3", "").Body.String() {
+		t.Error("two pages of a list are the same")
+	}
 	if other := send(handler(t, "", Options{Seed: 5}), "GET", "/orders/42", ""); other.Body.String() == first.Body.String() {
 		t.Error("another seed changed nothing")
 	}
@@ -114,10 +117,45 @@ func TestAnswers(t *testing.T) {
 		{"GET", "/orders/1", "code=418", 400, ""},
 		{"GET", "/orders/1", "code=abc", 400, ""},
 		{"POST", "/auth/login", "", 200, "static"},
+		{"HEAD", "/orders/1", "", 200, "generated"},
 	} {
 		w := send(h, tc.method, tc.target, "", "Prefer", tc.prefer)
 		if w.Code != tc.status || w.Header().Get(sourceHeader) != tc.source {
 			t.Errorf("%s %s, Prefer %q: %d from %q, want %d from %q", tc.method, tc.target, tc.prefer, w.Code, w.Header().Get(sourceHeader), tc.status, tc.source)
+		}
+	}
+}
+
+// The id from the path goes into a copy: the example belongs to the spec, which
+// all requests share.
+func TestExampleOfASchemaStaysAsItIs(t *testing.T) {
+	h := handler(t, `
+paths:
+  /orders/{id}: {get: {responses: {"200": {content: {application/json: {schema: {$ref: '#/components/schemas/Order'}}}}}}}
+  /last: {get: {responses: {"200": {content: {application/json: {schema: {$ref: '#/components/schemas/Order'}}}}}}}
+components: {schemas: {Order: {type: object, properties: {id: {type: integer}}, example: {id: 1}}}}
+`, Options{})
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if w := send(h, "GET", fmt.Sprintf("/orders/%d", 100+i), ""); !strings.Contains(w.Body.String(), fmt.Sprintf(`"id": %d`, 100+i)) {
+				t.Errorf("order %d: %s", 100+i, w.Body)
+			}
+		}()
+	}
+	wg.Wait()
+	if w := send(h, "GET", "/last", ""); !strings.Contains(w.Body.String(), `"id": 1`+"\n") {
+		t.Errorf("the example has changed: %s", w.Body)
+	}
+}
+
+func TestStatusRanges(t *testing.T) {
+	h := handler(t, "paths: {/x: {get: {responses: {4XX: {content: {application/json: {example: range}}}, default: {content: {application/json: {example: rest}}}}}}}", Options{})
+	for code, want := range map[string]string{"404": "range", "503": "rest"} {
+		if w := send(h, "GET", "/x", "", "Prefer", "code="+code); fmt.Sprint(w.Code) != code || strings.TrimSpace(w.Body.String()) != `"`+want+`"` {
+			t.Errorf("code=%s: %d %s", code, w.Code, w.Body)
 		}
 	}
 }
@@ -153,6 +191,7 @@ paths:
 }
 
 const everything = `
+components: {schemas: {Number: {type: integer}}}
 paths:
   /p/{id}:
     post:
@@ -164,8 +203,11 @@ paths:
         - {name: filter, in: query, style: deepObject, schema: {type: object, additionalProperties: false, properties: {min: {type: integer}}}}
         - {name: json, in: query, content: {application/json: {schema: {type: object, required: [a]}}}}
         - {name: either, in: query, schema: {oneOf: [{type: integer}, {type: string, format: date}]}}
+        - {name: all, in: query, schema: {allOf: [{$ref: '#/components/schemas/Number'}, {minimum: 3}]}}
+        - {name: ref, in: query, schema: {$ref: '#/components/schemas/Number', maximum: 1}}
         - {name: need, in: query, required: true, schema: {type: string}}
         - {name: X-Trace, in: header, schema: {type: array, items: {type: integer}}}
+        - {name: X-Kind, in: header, schema: {type: array, items: {enum: [a, b]}}}
         - {name: Authorization, in: header, required: true, schema: {type: string}}
         - {name: sid, in: cookie, schema: {type: string, minLength: 3}}
       requestBody:
@@ -179,6 +221,7 @@ paths:
                 name: {type: string, nullable: true, maxLength: 3}
                 items: {type: array, items: {type: object, required: [sku], properties: {n: {type: integer, minimum: 1}}}}
                 kind: {oneOf: [{type: integer}, {type: boolean}]}
+                not_a: {not: {const: a}}
           application/x-www-form-urlencoded:
             schema: {type: object, properties: {n: {type: integer}, many: {type: array, items: {type: integer}}}}
       responses: {"200": {description: ok}}
@@ -189,6 +232,8 @@ func TestValidation(t *testing.T) {
 	for _, tc := range []struct{ query, header, body, want string }{
 		{"", "", "", ""},
 		{"tags=1&tags=2&csv=true,false&pipe=1|2&filter[min]=3&json={\"a\":1}&either=2026-01-02", "", "", ""},
+		{"all=3&ref=2", "", "", ""}, // 3.0 ignores what stands next to a $ref
+		{"all=2", "", "", "query all must be at least 3"},
 		{"tags=1&tags=x", "", "", "query tags[1] must be an integer, got string"},
 		{"tags=1&tags=2&tags=3", "", "", "query tags must have at most 2 items, has 3"},
 		{"csv=true,maybe", "", "", "query csv[1] must be a boolean, got string"},
@@ -197,12 +242,18 @@ func TestValidation(t *testing.T) {
 		{"either=never", "", "", "query either matches none of the alternatives"},
 		{"need=again", "", "", "query need is given more than once"},
 		{"", "X-Trace: 1, 2", "", ""},
+		{"", "X-Kind: a, b", "", ""},
+		{"", "", `{"name":"a","not_a":"a"}`, "body not_a is ruled out by the schema"},
 		{"", "X-Trace: 1, b", "", "header X-Trace[1] must be an integer, got string"},
 		{"", "Cookie: sid=ab", "", "cookie sid must have at least 3 characters, has 2"},
 		{"", "", `{"name":null}`, ""},
 		{"", "", `{"name":"long","x":1}`, "body name must have at most 3 characters, has 4; body x unknown field"},
 		{"", "", `{"items":[{"sku":1},{"n":0}]}`, "body items[1].n must be at least 1; body items[1].sku required field missing; body name required field missing"},
 		{"", "", `{"name":"a","kind":"x"}`, "body kind matches none of the alternatives"},
+		{"tags=1e1000001", "", "", "query tags[0] must be an integer, got string"}, // makes the schema library panic
+		{"json={\"a\":1e1000001}", "", "", "query json is not valid JSON"},
+		{"", "", `{"name":"a","kind":[{"n":-1E-1000001}]}`, "body  is not valid JSON: the number -1E-1000001 is out of range"},
+		{"", "", `{"name":"a","kind":1` + strings.Repeat("0", 2000) + `}`, "body  is not valid JSON: the number 10000000000000000000 is out of range"},
 		{"", "", `{"name":`, "body  is not valid JSON"},
 		{"", "", `{"name":"a"} {}`, "body  is not valid JSON"},
 		{"", "Content-Type: text/plain", "hello", `header Content-Type must be application/json or application/x-www-form-urlencoded, got "text/plain"`},
@@ -250,7 +301,7 @@ func TestCORS(t *testing.T) {
 		t.Errorf("preflight: %d %v", w.Code, w.Header())
 	}
 	for origin, credentials := range map[string]bool{
-		"http://localhost:5173": true, "http://127.0.0.1": true, "http://[::1]:3000": true,
+		"http://localhost:5173": true, "http://127.0.0.1": true, "http://[::1]:3000": true, "http://app.localhost:3000": true,
 		"https://evil.example": false, "https://localhost.evil.example": false, "null": false,
 	} {
 		w := send(h, "GET", "/orders?page=0", "", "Origin", origin) // errors must be readable too
@@ -264,6 +315,34 @@ func TestCORS(t *testing.T) {
 	}
 	if w := send(handler(t, "", Options{}), "GET", "/orders", "", "Origin", "http://localhost"); w.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Error("CORS is off, the header is there")
+	}
+}
+
+// Any page the developer visits can send requests to this server. What it proxies
+// may be reachable from this machine only, so the real API decides who reads it.
+func TestProxyDoesNotOpenTheAPIToStrangers(t *testing.T) {
+	h := handler(t, keyed, Options{CORS: true, Validate: true, Proxy: api(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Host, "127.0.0.1:") { // most servers choose the site by this name
+			t.Errorf("the real API was called %q", r.Host)
+		}
+		if r.Header.Get("Origin") == "https://partner.example" {
+			w.Header().Set("Access-Control-Allow-Origin", "https://partner.example")
+		}
+		w.WriteHeader(299)
+	})})
+	for origin, allowed := range map[string]string{
+		"https://evil.example": "", "https://partner.example": "https://partner.example", "http://localhost:3000": "http://localhost:3000",
+	} {
+		w := send(h, "GET", "/things/1", "", "Origin", origin)
+		if got := w.Header().Get("Access-Control-Allow-Origin"); w.Code != 299 || got != allowed {
+			t.Errorf("%s: %d, allowed for %q, want %q", origin, w.Code, got, allowed)
+		}
+	}
+	if w := send(h, "OPTIONS", "/things/1", "", "Origin", "https://evil.example", "Access-Control-Request-Method", "PUT"); w.Code != 299 {
+		t.Errorf("the preflight did not reach the real API: %d", w.Code)
+	}
+	if w := send(h, "GET", "/not/in/the/spec", ""); w.Code != 299 { // there is nothing to validate it with
+		t.Errorf("a path the spec does not know: %d", w.Code)
 	}
 }
 
@@ -382,13 +461,15 @@ func TestRecordThenReplay(t *testing.T) {
 	if w := send(h, "GET", "/things/other", ""); w.Code != 200 || w.Header().Get(sourceHeader) != "generated" {
 		t.Errorf("without a recording: %d %v", w.Code, w.Header())
 	}
-	for _, file := range files {
-		if err := os.WriteFile(file, []byte("{"), 0o600); err != nil {
-			t.Fatal(err)
+	for _, damaged := range []string{"{", `{"status": 20}`} {
+		for _, file := range files {
+			if err := os.WriteFile(file, []byte(damaged), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	if w := send(h, "POST", "/things", "two"); w.Code != 500 || !strings.Contains(w.Body.String(), "POST_things_") {
-		t.Errorf("a damaged recording: %d %s", w.Code, w.Body)
+		if w := send(h, "POST", "/things", "two"); w.Code != 500 || !strings.Contains(w.Body.String(), "POST_things_") {
+			t.Errorf("a damaged recording: %d %s", w.Code, w.Body)
+		}
 	}
 }
 
@@ -404,6 +485,46 @@ func TestBinaryRecording(t *testing.T) {
 	w := send(handler(t, "paths: {/logo: {get: {responses: {}}}}", Options{Replay: dir}), "GET", "/logo", "")
 	if w.Code != 203 || !bytes.Equal(w.Body.Bytes(), want) || w.Header().Get("Content-Type") != "image/png" {
 		t.Errorf("%d %v %v", w.Code, w.Header(), w.Body.Bytes())
+	}
+}
+
+// Neither may be recorded: one is too large to keep whole, the other never ends.
+func TestLargeAndEndlessAnswersPassThrough(t *testing.T) {
+	dir := t.TempDir()
+	server := httptest.NewServer(handler(t, keyed, Options{Record: dir, Proxy: api(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/large") {
+			_, _ = w.Write(make([]byte, maxBody+10))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: 1\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})}))
+	defer server.Close()
+	res, err := http.Get(server.URL + "/large")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := io.Copy(io.Discard, res.Body); n != maxBody+10 || err != nil {
+		t.Errorf("%d bytes arrived, %v", n, err)
+	}
+	_ = res.Body.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", server.URL+"/events", nil)
+	if res, err = http.DefaultClient.Do(req); err != nil {
+		t.Fatal(err)
+	}
+	event := make([]byte, 7)
+	if _, err := io.ReadFull(res.Body, event); err != nil || string(event) != "data: 1" {
+		t.Errorf("event %q, %v", event, err)
+	}
+	cancel()
+	_ = res.Body.Close()
+	if files, _ := os.ReadDir(dir); len(files) != 0 {
+		t.Errorf("recorded: %v", files)
 	}
 }
 
