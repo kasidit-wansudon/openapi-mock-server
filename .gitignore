@@ -1,10 +1,6 @@
-# Go binaries
-/bin/
-*.exe
+/mock-server
+/recordings/
 *.test
 *.out
-# Env
 .env
-config/local.yaml
-# Vendor
-/vendor/
+!go.sum
