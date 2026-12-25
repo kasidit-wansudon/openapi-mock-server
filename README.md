@@ -1,154 +1,42 @@
 # openapi-mock-server
 
-Parse an OpenAPI 3.x spec and instantly spin up a mock HTTP server. Generates realistic fake responses from JSON schemas, validates incoming requests, and supports proxy + record mode.
+Point `mock-server` at an OpenAPI file and the API exists: every path answers with data that fits its schema. Build the front end before the back end is there, or put the server in front of the real API to record its answers and see where they differ from the spec.
 
-[![Go Version](https://img.shields.io/badge/Go-1.21+-blue)](https://golang.org)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+One binary, OpenAPI 3.0 and 3.1, YAML or JSON.
 
-## Features
-
-- Parse OpenAPI 3.x YAML or JSON spec
-- Auto-generate routes from `paths` definitions
-- Generate realistic fake data from response schemas (faker)
-- Request validation: wrong params/headers/body → 422 with details
-- `x-mock-response` extension for custom static responses
-- Proxy mode: forward to real API + record responses
-- Replay recorded responses (for offline testing)
-- CORS headers for frontend development
-
-## Installation
+## Try it
 
 ```bash
-go install github.com/kasidit-wansudon/openapi-mock-server/cmd/mock-server@latest
+git clone https://github.com/kasidit-wansudon/openapi-mock-server && cd openapi-mock-server
+go install github.com/kasidit-wansudon/openapi-mock-server/cmd/mock-server@latest   # Go 1.24 or newer
+
+mock-server --spec examples/orders-api.yaml --validate-requests
 ```
 
-## Quick Start
-
-```bash
-# Start mock server from OpenAPI spec
-mock-server --spec openapi.yaml --port 8080
-
-# With request validation enabled
-mock-server --spec openapi.yaml --port 8080 --validate-requests
-
-# Proxy to real API + record
-mock-server --spec openapi.yaml --port 8080 \
-  --proxy https://api.example.com \
-  --record ./recordings/
-```
-
-## OpenAPI Spec Example
-
-```yaml
-# openapi.yaml
-openapi: "3.0.3"
-info:
-  title: Orders API
-  version: "1.0.0"
-paths:
-  /orders:
-    get:
-      summary: List orders
-      parameters:
-        - name: status
-          in: query
-          schema:
-            type: string
-            enum: [pending, shipped, delivered]
-        - name: page
-          in: query
-          schema:
-            type: integer
-            minimum: 1
-      responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/Order'
-                  meta:
-                    $ref: '#/components/schemas/Pagination'
-
-  /orders/{id}:
-    get:
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: integer
-      responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Order'
-        "404":
-          description: Order not found
-
-components:
-  schemas:
-    Order:
-      type: object
-      properties:
-        id:         { type: integer, example: 1 }
-        order_number: { type: string, example: "ORD-001" }
-        status:     { type: string, enum: [pending, shipped, delivered] }
-        total:      { type: number, format: float, example: 99.99 }
-        created_at: { type: string, format: date-time }
-```
-
-## Generated Response Example
-
-```json
-GET /orders -> 200
+```console
+$ curl localhost:8080/orders/42
 {
-  "data": [
-    {
-      "id": 4821,
-      "order_number": "ORD-4821",
-      "status": "shipped",
-      "total": 124.50,
-      "created_at": "2026-04-10T08:32:15Z"
-    }
-  ],
-  "meta": {
-    "total": 243,
-    "per_page": 20,
-    "current_page": 1
-  }
+  "created_at": "2026-01-13T11:25:58Z",
+  "customer_id": 2904,
+  "id": 42,
+  ...
+  "order_number": "ORD-7245",
+  "status": "pending",
+  "total": 46.58
 }
-```
 
-## Custom Static Response (`x-mock-response`)
-
-```yaml
-paths:
-  /auth/login:
-    post:
-      x-mock-response:
-        status: 200
-        body:
-          token: "mock-jwt-token-for-testing"
-          user:
-            id: 1
-            name: "Test User"
-```
-
-## Request Validation Error
-
-```json
+$ curl localhost:8080/orders -H 'Content-Type: application/json' -d '{"total":"12","items":[{"sku":"A-1"}]}'
 {
   "error": "Request validation failed",
   "details": [
     {
       "location": "body",
       "path": "customer_id",
+      "message": "required field missing"
+    },
+    {
+      "location": "body",
+      "path": "items[0].quantity",
       "message": "required field missing"
     },
     {
@@ -160,44 +48,85 @@ paths:
 }
 ```
 
-## CLI Reference
+## Which answer you get
 
-| Flag | Description | Default |
-|------|-------------|---------|
-| `--spec FILE` | OpenAPI spec file (YAML or JSON) | required |
-| `--port PORT` | Port to listen on | `8080` |
-| `--validate-requests` | Validate incoming requests | `false` |
-| `--proxy URL` | Proxy to real API URL | — |
-| `--record DIR` | Record proxy responses | — |
-| `--replay DIR` | Replay recorded responses | — |
-| `--delay MS` | Add artificial latency | `0` |
-| `--cors` | Add CORS headers | `true` |
-| `--verbose` | Log all requests | `false` |
+The status is the first 2xx of the operation. Ask for another one with a header: `Prefer: code=404`.
 
-## Project Structure
+The body is the first of these that exists:
+
+1. `x-mock-response` on the operation, a fixed answer of your own:
+
+   ```yaml
+   /auth/login:
+     post:
+       x-mock-response:
+         status: 200
+         headers: { X-Session: mock }
+         body: { token: mock-token-for-testing }
+   ```
+2. the `example` (or first of the `examples`) of the media type
+3. made-up data for the schema
+
+Made-up data keeps to types, enums, formats, limits, `multipleOf`, `pattern`, `uniqueItems`, `allOf`, `oneOf` with discriminator, and so on. Names help: `email`, `city`, `created_at` or `price` look like what they are. An `example` in the schema is used as it is, but in a list only for the first item, so that the items differ.
+
+The same request always gets the same answer, so a page does not change with every reload. `--seed 2` gives other data. The `id` in the path comes back in the body.
+
+The header `X-Mock-Source` says where an answer came from: `static`, `example`, `generated`, `proxy` or `recording`.
+
+There is no memory: an order you POST will not be in the list afterwards.
+
+## Record and replay
+
+```bash
+# pass requests on, keep the answers
+mock-server --spec openapi.yaml --proxy https://api.example.com --record ./recordings
+
+# later, without a network
+mock-server --spec openapi.yaml --replay ./recordings
+```
+
+One readable JSON file per different request (method, path, query, body), which you can edit and commit. Request headers and `Set-Cookie` are never written, and neither are query parameters that the spec declares as an API key. **The answers themselves are stored as they are**: look at them before you commit if they come from a system with real data. What has no recording is made up.
+
+While proxying, the log shows every answer that does not fit the spec:
 
 ```
-openapi-mock-server/
-├── cmd/mock-server/main.go
-├── loader/spec_loader.go       # Parse OpenAPI 3.x YAML/JSON
-├── router/router.go            # Generate routes from spec
-├── responder/
-│   ├── responder.go            # Select response strategy
-│   └── generator.go            # Fake data from JSON Schema
-├── validator/
-│   ├── request_validator.go
-│   └── response_validator.go
-├── proxy/proxy.go              # Proxy + record mode
-├── recorder/recorder.go        # Save/replay recordings
-└── examples/
-    ├── petstore.yaml
-    └── orders-api.yaml
+GET /things/{id} → 200 differs from the spec: n required field missing
 ```
 
-## Related Projects
+## Flags
 
-- [laravel-api-scaffold](https://github.com/kasidit-wansudon/laravel-api-scaffold)
-- [oak-cli](https://github.com/kasidit-wansudon/oak-cli) — `oak generate sdk`
+| Flag | Default | |
+|---|---|---|
+| `--spec FILE` | | required |
+| `--port PORT` | `8080` | |
+| `--host ADDRESS` | `127.0.0.1` | `0.0.0.0` lets other machines in |
+| `--validate-requests` | off | 422 for wrong parameters and bodies |
+| `--proxy URL` | | ask the real API |
+| `--record DIR` | | save what `--proxy` returns |
+| `--replay DIR` | | answer from recordings |
+| `--delay MS` | `0` | wait before each answer |
+| `--cors` | on | `--cors=false` to switch off. Pages on localhost may send cookies, others may not |
+| `--seed N` | `1` | other made-up data |
+| `--verbose` | off | log every request |
+
+Paths work with and without the path of the `servers` entry: `/orders` and `/v1/orders`.
+
+## Limits
+
+- `$ref` works within one file. Bundle a spec that is spread over several files first. References to files or URLs are refused, not fetched.
+- Security schemes are not enforced: no request is refused for a missing token.
+- Checked bodies are JSON and URL-encoded forms, up to 10 MB. Multipart and XML bodies pass unchecked. Object parameters are checked only in the `deepObject` style.
+- XML and binary answers need an example.
+- The generator does not know `not`, `if`, `contains`, `dependentRequired`, `patternProperties` and `propertyNames`. The validator does. An answer that breaks one of them is still sent, with an `X-Mock-Warning` header and a line in the log.
+- Patterns use Go's regular expressions. One with a lookahead is not checked (the server says so at the start) and needs an example.
+
+## Tests
+
+```bash
+go test -race ./...
+```
+
+The generator is tested against an independent JSON Schema validator, and the proxy against a local server that plays the real API.
 
 ## License
 
