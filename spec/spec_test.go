@@ -45,6 +45,7 @@ func TestWhatIsRefused(t *testing.T) {
 		"parameter in nowhere":  {string(doc("3.0.3", "paths:\n  /x:\n    get: {parameters: [{name: a, in: body}]}")), "body"},
 		"mock status":           {string(doc("3.0.3", "paths:\n  /x:\n    get: {x-mock-response: {status: 42}}")), "42"},
 		"alias bomb":            {bomb, "aliases"},
+		"alias inside itself":   {"a: &a [*a]\n", "inside itself"},
 	} {
 		if _, err := Parse([]byte(tc.text)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: got %.300v, want something with %q", name, err, tc.want)
@@ -55,6 +56,10 @@ func TestWhatIsRefused(t *testing.T) {
 func TestYAMLKeepsItsMeaning(t *testing.T) {
 	s := parse(t, "3.0", oneResponse+`example: {day: 2026-01-02, big: 12345678901234567890, hex: 0x10, answer: no, "null": null, half: .5}`)
 	got := s.Operations[0].Responses[0].Media[0].Example.(map[string]any)
+	merged := parse(t, "3.0", "x-a: &a {p: a, q: a}\nx-b: &b {q: b, r: b}\n"+oneResponse+`example: {p: own, <<: [*a, *b]}`)
+	if v := merged.Operations[0].Responses[0].Media[0].Example.(map[string]any); v["p"] != "own" || v["q"] != "a" || v["r"] != "b" {
+		t.Errorf("merge keys: %v", v)
+	}
 	for key, want := range map[string]string{"day": "2026-01-02", "big": "12345678901234567890", "hex": "16", "answer": "no", "half": "0.5"} {
 		if text := toText(got[key]); text != want {
 			t.Errorf("%s = %q (%T), want %q", key, text, got[key], want)

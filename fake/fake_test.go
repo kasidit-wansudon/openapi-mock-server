@@ -148,13 +148,14 @@ Leaf: {type: object, additionalProperties: false, required: [kind, n], propertie
 
 func TestImpossibleSchemas(t *testing.T) {
 	for name, text := range map[string]string{
-		"limits":     "Main: {type: integer, minimum: 5, maximum: 4}",
-		"no integer": "Main: {type: integer, minimum: 1.2, maximum: 1.8}",
-		"no step":    "Main: {type: integer, multipleOf: 50, minimum: 51, maximum: 99}",
-		"length":     "Main: {type: string, minLength: 4, maxLength: 3}",
-		"unique":     "Main: {type: array, minItems: 3, uniqueItems: true, items: {type: boolean}}",
-		"pattern":    "Main: {type: string, pattern: '^a$', minLength: 2}",
-		"huge":       "Main: {type: array, minItems: 100000000, items: {type: integer}}",
+		"limits":      "Main: {type: integer, minimum: 5, maximum: 4}",
+		"no integer":  "Main: {type: integer, minimum: 1.2, maximum: 1.8}",
+		"no step":     "Main: {type: integer, multipleOf: 50, minimum: 51, maximum: 99}",
+		"length":      "Main: {type: string, minLength: 4, maxLength: 3}",
+		"unique":      "Main: {type: array, minItems: 3, uniqueItems: true, items: {type: boolean}}",
+		"pattern":     "Main: {type: string, pattern: '^a$', minLength: 2}",
+		"huge":        "Main: {type: array, minItems: 100000000, items: {type: integer}}",
+		"huge in all": "Main: {type: array, minItems: 900, items: {type: array, minItems: 900, items: {type: array, minItems: 900, items: {type: boolean}}}}",
 	} {
 		s, schema := schemas(t, "3.0.3", text)
 		if v, err := fake.New(1, s.Resolve).Value(schema.Raw); err == nil {

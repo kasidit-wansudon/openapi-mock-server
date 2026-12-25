@@ -2,6 +2,7 @@ package spec
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -23,7 +24,7 @@ func decode(text []byte) (map[string]any, error) {
 	var tree any
 	if bytes.HasPrefix(bytes.TrimSpace(text), []byte("{")) {
 		var err error
-		if tree, err = jsonschema.UnmarshalJSON(bytes.NewReader(text)); err != nil {
+		if tree, err = ParseJSON(text); err != nil {
 			return nil, err
 		}
 	} else {
@@ -31,9 +32,8 @@ func decode(text []byte) (map[string]any, error) {
 		if err := yaml.Unmarshal(text, &node); err != nil {
 			return nil, err
 		}
-		left := maxNodes
 		var err error
-		if tree, err = fromYAML(&node, &left); err != nil {
+		if tree, err = (&expander{left: maxNodes, open: map[*yaml.Node]bool{}}).value(&node); err != nil {
 			return nil, err
 		}
 	}
@@ -44,22 +44,33 @@ func decode(text []byte) (map[string]any, error) {
 	return doc, nil
 }
 
-func fromYAML(n *yaml.Node, left *int) (any, error) {
-	if *left--; *left < 0 {
+// expander turns YAML nodes into plain values and copies what aliases point to.
+type expander struct {
+	left int                 // nodes until it gives up
+	open map[*yaml.Node]bool // targets of the aliases it is inside of
+}
+
+func (e *expander) value(n *yaml.Node) (any, error) {
+	if e.left--; e.left < 0 {
 		return nil, errors.New("too many nodes, or YAML aliases that multiply")
 	}
 	switch n.Kind {
 	case 0:
 		return nil, nil
 	case yaml.DocumentNode:
-		return fromYAML(n.Content[0], left)
+		return e.value(n.Content[0])
 	case yaml.AliasNode:
-		return fromYAML(n.Alias, left)
+		if e.open[n.Alias] {
+			return nil, fmt.Errorf("line %d: the YAML alias *%s stands inside itself", n.Line, n.Value)
+		}
+		e.open[n.Alias] = true
+		defer delete(e.open, n.Alias)
+		return e.value(n.Alias)
 	case yaml.SequenceNode:
 		list := make([]any, len(n.Content))
 		for i, item := range n.Content {
 			var err error
-			if list[i], err = fromYAML(item, left); err != nil {
+			if list[i], err = e.value(item); err != nil {
 				return nil, err
 			}
 		}
@@ -68,15 +79,21 @@ func fromYAML(n *yaml.Node, left *int) (any, error) {
 		object := make(map[string]any, len(n.Content)/2)
 		for i := 0; i < len(n.Content); i += 2 {
 			key := n.Content[i]
-			value, err := fromYAML(n.Content[i+1], left)
+			value, err := e.value(n.Content[i+1])
 			if err != nil {
 				return nil, err
 			}
 			if key.ShortTag() == "!!merge" {
-				merged, _ := value.(map[string]any)
-				for k, v := range merged {
-					if _, own := object[k]; !own {
-						object[k] = v
+				parents, several := value.([]any)
+				if !several {
+					parents = []any{value}
+				}
+				for _, parent := range parents {
+					merged, _ := parent.(map[string]any)
+					for k, v := range merged {
+						if _, own := object[k]; !own {
+							object[k] = v
+						}
 					}
 				}
 				continue
@@ -93,16 +110,50 @@ func fromYAML(n *yaml.Node, left *int) (any, error) {
 		err := n.Decode(&b)
 		return b, err
 	case "!!int", "!!float":
-		if v, err := jsonschema.UnmarshalJSON(strings.NewReader(n.Value)); err == nil {
+		if v, err := ParseJSON([]byte(n.Value)); err == nil {
 			return v, nil
 		}
 		var f float64 // 0x1F, 1_000, .5
 		if err := n.Decode(&f); err != nil {
 			return nil, err
 		}
-		return jsonschema.UnmarshalJSON(strings.NewReader(strconv.FormatFloat(f, 'f', -1, 64)))
+		return ParseJSON([]byte(strconv.FormatFloat(f, 'f', -1, 64)))
 	}
 	return n.Value, nil
+}
+
+// ParseJSON decodes one JSON value and keeps numbers exact. The schema library
+// calculates with fractions: 1e999999 would cost it a tenth of a second and
+// 1e1000001 makes it panic. Such numbers are errors here.
+func ParseJSON(text []byte) (any, error) {
+	v, err := jsonschema.UnmarshalJSON(bytes.NewReader(text))
+	if err != nil {
+		return nil, err
+	}
+	return v, checkNumbers(v)
+}
+
+func checkNumbers(v any) error {
+	switch v := v.(type) {
+	case map[string]any:
+		for _, child := range v {
+			if err := checkNumbers(child); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if err := checkNumbers(child); err != nil {
+				return err
+			}
+		}
+	case json.Number:
+		_, exponent, found := strings.Cut(strings.ToLower(v.String()), "e")
+		if n, err := strconv.Atoi(exponent); len(v) > 1000 || found && (err != nil || n < -400 || n > 400) {
+			return fmt.Errorf("the number %.20s is out of range", v)
+		}
+	}
+	return nil
 }
 
 // cursor is a place in the document together with its JSON pointer, which is

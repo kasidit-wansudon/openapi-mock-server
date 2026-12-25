@@ -287,7 +287,6 @@ func (r *reader) param(at cursor) (Param, error) {
 	default:
 		return p, fmt.Errorf("in must be query, path, header or cookie, not %q", p.In)
 	}
-	p.Required = p.Required || p.In == "path"
 	p.Explode = p.Style == "form"
 	if at.has("explode") {
 		p.Explode = at.flag("explode")
